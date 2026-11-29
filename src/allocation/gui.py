@@ -10,7 +10,7 @@ import yaml
 
 from PySide6.QtCore import (QAbstractTableModel, QEvent, QModelIndex, QSettings, QSize, Qt, Signal, QTimer,
                             qInstallMessageHandler)
-from PySide6.QtGui import QAction, QFont, QGuiApplication, QKeySequence, QPalette
+from PySide6.QtGui import QAction, QActionGroup, QFont, QGuiApplication, QKeySequence, QPalette
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFileDialog,
                                QHBoxLayout, QInputDialog, QLabel, QListWidget, QMainWindow, QMessageBox, QPushButton,
                                QLineEdit, QPlainTextEdit, QTextEdit,
@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFile
 
 from . import theme
 from .autosave import TransactionalSession
+from .yaml_comment_guard import comment_positions, preserve_scalar_edits, project_omitted_defaults, reject_comment_loss
 from .global_history import GlobalHistory
 from .document import (DocumentError, PeopleDoc, PlanDoc, ProjectList, detect_kind, dump_people, dump_plan, dump_projects,
                        plan_from_people, read_people, read_plan, read_projects, valid_year)
@@ -729,6 +730,7 @@ class WorkspaceWindow(QMainWindow):
         self._restore_autosave(self._autosave.state, True, set(self._autosave_people))
         for path, fingerprint in self._autosave.fingerprints.items():
             self.file_fingerprints[str(path)] = fingerprint
+        self.persist_read_encodings()
         self.backed_up.update(self._autosave.backed_up)
         self.update_save_status(reset=True)
         if context is None:
@@ -758,6 +760,32 @@ class WorkspaceWindow(QMainWindow):
             self._autosave_restoring = False
         if hasattr(self, 'yaml_panel'):
             self.yaml_panel.sync_from_workspace(preserve_dirty=False)
+
+    def yaml_source_text(self, key, canonical):
+        """현재 바인딩과 지문이 일치하는 단일 원본 텍스트만 표시한다."""
+        if not self._autosave:
+            return canonical
+        path = (self._autosave_project if key == 'projects' else
+                self._autosave_people.get(key.split(':', 1)[1]) if ':' in key else None)
+        if path is None:
+            return canonical
+        try:
+            data = path.read_bytes()
+            if hashlib.sha256(data).digest() != self._autosave.fingerprints[path]:
+                return canonical
+            text = decode_yaml(data, self._autosave_encodings[path]).text
+            if key == 'projects':
+                doc, dropped = read_projects(text)
+                actual = dump_projects(doc)
+            elif key.startswith('people:'):
+                doc, dropped = read_people(text)
+                actual = dump_people(doc)
+            else:
+                doc, dropped = read_plan(text), []
+                actual = dump_plan(doc)
+            return text.replace('\r\n', '\n').replace('\r', '\n') if not dropped and actual == canonical else canonical
+        except (OSError, UnicodeError, ValueError, DocumentError, yaml.YAMLError):
+            return canonical
 
     def apply_and_save_yaml(self, key, text):
         """YAML 편집기 텍스트를 파싱·검증한 뒤 문서에 반영하고 원본에 저장한다."""
@@ -804,9 +832,55 @@ class WorkspaceWindow(QMainWindow):
             return False
 
         if canonical == current_canonical:
-            self.yaml_panel.mark_saved(key, canonical)
-            self.statusBar().showMessage('변경된 내용이 없습니다.')
+            if not self._autosave:
+                self.warn('YAML 저장 실패', '단일 원본에 바인딩된 문서만 원문을 저장할 수 있습니다.')
+                return False
+            path = (self._autosave_project if key == 'projects' else self._autosave_people.get(year))
+            try:
+                if path is None or path in self._unsupported_sources:
+                    raise ValueError('지원되는 단일 원본이 없습니다.')
+                self._autosave.check_fingerprints()
+                source = decode_yaml(path.read_bytes(), self._autosave_encodings[path]).text
+                if self.yaml_panel._buffers[key].saved_text != source.replace('\r\n', '\n').replace('\r', '\n'):
+                    raise ValueError('표시된 내용이 원본과 달라 안전하게 저장할 수 없습니다.')
+                if '\r\n' in source:
+                    if source.replace('\r\n', '').find('\n') >= 0 or '\r' in source.replace('\r\n', ''):
+                        raise ValueError('혼합 줄바꿈 원본은 안전하게 저장할 수 없습니다.')
+                    output_text = text.replace('\n', '\r\n')
+                else:
+                    output_text = text
+                data = encode_yaml(output_text, self._autosave_encodings[path])
+                if data != path.read_bytes():
+                    backups = self.backed_up.copy()
+                    write_bundle([(path, data)], backups, expected=self._autosave.fingerprints,
+                                 guards=self._autosave.fingerprints)
+                    self.backed_up = backups
+                    self.file_fingerprints[str(path)] = hashlib.sha256(data).digest()
+                    # 원문 전용 변경은 현재 스냅샷 이력에 표현할 수 없으므로
+                    # 이전 이력을 무효화하고 새 지문으로 바인딩한다.
+                    self._bind_autosave()
+                    if self._autosave is None:
+                        raise ValueError('저장 후 자동 저장 재연결에 실패했습니다.')
+            except (OSError, UnicodeError, ValueError) as exc:
+                self.save_failure_status(exc)
+                self.warn('YAML 저장 실패', str(exc))
+                return False
+            self.yaml_panel.mark_saved(key, text)
+            self.statusBar().showMessage('YAML 원문 저장 완료 (이전 이력 초기화)')
             return True
+
+        def comments(value):
+            return [value[i:value.find('\n', i) if '\n' in value[i:] else len(value)]
+                    for i in comment_positions(value)]
+
+        original = self.yaml_panel._buffers[key].saved_text
+        try:
+            supported = comments(original) == comments(text) and preserve_scalar_edits(original, text) == text
+        except (ValueError, yaml.YAMLError):
+            supported = False
+        if not supported:
+            self.warn('YAML 저장 실패', '값과 주석·서식을 함께 변경할 수 없습니다. 주석을 먼저 저장하세요.')
+            return False
 
         old_snapshot = deepcopy(self._business_snapshot())
         old_proj_dirty = self.projects_dirty
@@ -874,7 +948,7 @@ class WorkspaceWindow(QMainWindow):
             return False
 
         self.yaml_panel.sync_from_workspace(preferred_key=key, preserve_dirty=True)
-        self.yaml_panel.mark_saved(key, canonical)
+        self.yaml_panel.mark_saved(key, self.yaml_source_text(key, canonical))
         self.statusBar().showMessage('YAML 저장 및 반영 완료')
         return True
 
@@ -963,21 +1037,71 @@ class WorkspaceWindow(QMainWindow):
                 if expected is None or hashlib.sha256(path.read_bytes()).digest() != expected:
                     raise ValueError(f'불러온 뒤 외부에서 변경된 파일: {path}')
             encodings = {path: self.file_encodings[str(path)][0] for path in paths}
+            baseline = {}
 
-            def serialize(snapshot):
+            def model_texts(snapshot):
                 projects, people, plans = snapshot
                 texts = {project_path: dump_projects(projects)} if project_path else {}
                 docs, dump = (plans, dump_plan) if self.planning else (people, dump_people)
                 texts.update({path: dump(docs[year]) for year, path in people_paths.items()})
+                return texts
+
+            def serialize(snapshot):
+                texts = model_texts(snapshot)
                 result = {}
                 for path, text in texts.items():
                     try:
+                        if path.exists():
+                            source = decode_yaml(path.read_bytes(), self.file_encodings[str(path)][0]).text
+                            first = path not in baseline
+                            if first:
+                                baseline[path] = (text, source)
+                            try:
+                                desired = text
+                                try:
+                                    text = preserve_scalar_edits(source, desired)
+                                except ValueError:
+                                    projected = project_omitted_defaults(source, baseline[path][0], desired)
+                                    text = preserve_scalar_edits(source, projected)
+                                if path == project_path:
+                                    parsed, dropped = read_projects(text)
+                                    verified = dump_projects(parsed)
+                                elif self.planning:
+                                    parsed, dropped = read_plan(text), []
+                                    verified = dump_plan(parsed)
+                                else:
+                                    parsed, dropped = read_people(text)
+                                    verified = dump_people(parsed)
+                                if dropped or verified != desired:
+                                    raise ValueError('주석 보존 결과가 편집 내용과 다릅니다.')
+                            except (ValueError, yaml.YAMLError, DocumentError):
+                                # 기본 필드 생략 등은 원문 바인딩 자체를 막지 않는다.
+                                # 원문과 업무 상태가 모두 최초 그대로일 때만 안전하다.
+                                if (desired, source) != baseline[path]:
+                                    raise
+                                text = source
                         result[path] = encode_yaml(text, encodings[path])
                     except UnicodeEncodeError as exc:
                         raise AutosaveEncodingError(path, encodings[path]) from exc
                 return result
 
-            session = TransactionalSession(self._business_snapshot(), serialize, backed_up=self.backed_up)
+            def history_metadata():
+                return ({path: self.file_encodings[str(path)][0] for path in paths}, encodings.copy())
+
+            def restore_metadata(codes):
+                encodings.update(codes)
+                for path, code in codes.items():
+                    self.file_encodings[str(path)] = (code, '이력 인코딩')
+                    self.read_encodings[str(path)] = code
+                if project_path:
+                    self.document_encodings['projects'] = {codes[project_path]}
+                prefix = 'plan:' if self.planning else 'people:'
+                for year, path in people_paths.items():
+                    self.document_encodings[prefix + year] = {codes[path]}
+
+            session = TransactionalSession(self._business_snapshot(), serialize, backed_up=self.backed_up,
+                                           capture_history_bytes=True, history_metadata=history_metadata,
+                                           restore_metadata=restore_metadata, compare_model=model_texts)
             if any(session.fingerprints[path] != self.file_fingerprints[str(path)] for path in paths):
                 raise ValueError('불러오는 동안 원본이 외부에서 변경되었습니다.')
             self._autosave = session
@@ -1322,8 +1446,10 @@ class WorkspaceWindow(QMainWindow):
                     if year in old[index] and year in current[index] and dump(old[index][year]) != dump(current[index][year]):
                         jobs.append((path, dump(current[index][year]), ('plan:' if self.planning else 'people:') + year))
                         expected[path] = self._autosave.fingerprints[path]
-            for kind, year, path, _, fingerprint in selected:
+            for kind, year, path, sources, fingerprint in selected:
                 text = dump_projects(current[0]) if kind == 'projects' else dump(current[index][year])
+                # 통합본을 만들 때도 각 기존 원본의 주석 손실을 허용하지 않는다.
+                reject_comment_loss([(Path(source).resolve(), text.encode('utf-8')) for source in sources])
                 jobs.append((path, text, kind if year is None else kind + ':' + year))
                 expected[path] = fingerprint
             prepared = []
@@ -1342,6 +1468,7 @@ class WorkspaceWindow(QMainWindow):
                     code, data = 'utf-8', encode_yaml(text, 'utf-8')
                 prepared.append((path, data))
                 encodings[path] = code
+            reject_comment_loss(prepared)
             self.set_save_status('저장 중')
             write_bundle(prepared, self.backed_up, expected=expected, guards=guards)
             success = True
@@ -1438,6 +1565,7 @@ class WorkspaceWindow(QMainWindow):
                     code, data = 'utf-8', encode_yaml(text, 'utf-8')
                 prepared.append((path, data))
                 resolved.append((path, key, code))
+            reject_comment_loss(prepared)
             write_bundle(prepared, self.backed_up, expected=expected)
         except (OSError, UnicodeError, ValueError) as exc:
             if '원본 복구 실패' in str(exc):
@@ -1981,6 +2109,7 @@ class WorkspaceWindow(QMainWindow):
             plan_doc = PlanDoc(year, [])
             texts = [dump_projects(project_doc), dump_plan(plan_doc) if self.planning else dump_people(person_doc)]
             prepared = [(path, encode_yaml(text, 'utf-8')) for (path, _), text in zip(chosen, texts)]
+            reject_comment_loss(prepared)
             self.set_save_status('저장 중')
             write_bundle(prepared, self.backed_up, expected={path: fingerprint for path, fingerprint in chosen})
         except (OSError, UnicodeError, ValueError, TypeError, DocumentError) as exc:
@@ -2086,7 +2215,7 @@ class WorkspaceWindow(QMainWindow):
         protected.update(Path(p).resolve() for sources in self.people_sources.values() for p in sources)
         protected.update(Path(p).resolve() for p in self.plan_sources.values() if p)
         protected.update(Path(p).resolve() for p in getattr(self, 'protected_paths', lambda: [])())
-        prepared, expected = [], {}
+        prepared, expected, source_guards = [], {}, {}
         previous_status = None
         try:
             for raw_path, text, key in jobs:
@@ -2098,6 +2227,23 @@ class WorkspaceWindow(QMainWindow):
                 unsafe = {Path(p).resolve() for p in self._copy_sources(key)} & self._unsupported_sources
                 if unsafe:
                     raise ValueError('지원하지 않는 원본 항목이 있어 사본을 만들 수 없습니다: ' + ', '.join(map(str, unsafe)))
+                sources = self._copy_sources(key)
+                for raw_source in sources:
+                    source_path = Path(raw_source).resolve()
+                    fingerprint = self.file_fingerprints.get(str(source_path))
+                    if fingerprint is None or hashlib.sha256(source_path.read_bytes()).digest() != fingerprint:
+                        raise ValueError(f'원본 외부 변경 충돌: {source_path}')
+                    if source_path in source_guards and source_guards[source_path] != fingerprint:
+                        raise ValueError(f'원본 지문 충돌: {source_path}')
+                    source_guards[source_path] = fingerprint
+                if len(sources) == 1:
+                    source_path = Path(sources[0]).resolve()
+                    preserved = self.yaml_source_text(key, text)
+                    if preserved == text:
+                        reject_comment_loss([(source_path, text.encode('utf-8'))])
+                    text = preserved
+                else:
+                    reject_comment_loss([(Path(source).resolve(), text.encode('utf-8')) for source in sources])
                 fingerprint = hashlib.sha256(path.read_bytes()).digest() if path.exists() else None
                 if fingerprint is not None and not self.confirm('기존 사본 덮어쓰기', f'{path}\n기존 파일을 교체할까요?'):
                     return False
@@ -2112,9 +2258,10 @@ class WorkspaceWindow(QMainWindow):
                     data = encode_yaml(text, 'utf-8')
                 expected[path] = fingerprint
                 prepared.append((path, data))
+            reject_comment_loss(prepared)
             previous_status = (self.save_status_label.text(), self.save_status_label.toolTip())
             self.set_save_status('저장 중')
-            write_bundle(prepared, self._copy_backed_up, expected=expected)
+            write_bundle(prepared, self._copy_backed_up, expected=expected, guards=source_guards)
         except (OSError, UnicodeError, ValueError, TypeError, DocumentError) as exc:
             self.warn('사본 내보내기 실패', str(exc))
             return False
@@ -2561,6 +2708,9 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.settings = settings if settings is not None else QSettings('prouman', 'prouman')
         self._migrate_settings()
+        selected_theme = self.settings.value('theme_mode', 'system')
+        selected_theme = selected_theme if selected_theme in ('system', 'light', 'dark') else 'system'
+        theme.set_mode(selected_theme)
         self.workspaces = [WorkspaceWindow(_ModeSettings(self.settings, 'actual')),
                            WorkspaceWindow(_ModeSettings(self.settings, 'planning'), planning=True)]
         self.history = GlobalHistory()
@@ -2633,10 +2783,27 @@ class MainWindow(QMainWindow):
             action.setShortcuts([QKeySequence(key) for key in keys])
             action.triggered.connect(lambda checked=False, step=step: self.change_font_size(step))
             view_menu.addAction(action)
+        view_menu.addSeparator()
+        self.theme_actions = QActionGroup(self)
+        self.theme_actions.setExclusive(True)
+        for label, mode in (('시스템 테마', 'system'), ('밝은 테마', 'light'), ('어두운 테마', 'dark')):
+            action = QAction(label, self)
+            action.setCheckable(True)
+            action.setChecked(mode == selected_theme)
+            action.triggered.connect(lambda checked=False, mode=mode: self.set_theme_mode(mode))
+            self.theme_actions.addAction(action)
+            view_menu.addAction(action)
         self.resize(1280, 850)
         self.set_mode(self.settings.value('work_mode', self.ACTUAL, type=int))
         theme.apply_window_theme(self)
         QApplication.instance().paletteChanged.connect(self._apply_main_theme)
+
+    def set_theme_mode(self, mode):
+        if mode not in ('system', 'light', 'dark'):
+            return
+        theme.set_mode(mode)
+        self.settings.setValue('theme_mode', mode)
+        self._apply_main_theme()
 
     def _apply_main_theme(self):
         if getattr(self, '_theme_applying', False):

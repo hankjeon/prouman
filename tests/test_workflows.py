@@ -341,7 +341,8 @@ class WorkflowGuiTests(unittest.TestCase):
         menus = {a.text(): a.menu() for a in window.menuBar().actions()}
         self.assertEqual([a.text() for a in menus['파일'].actions()],
                          ['새로 만들기', '불러오기', '저장 위치 지정', '실적 파일에서 계획 준비', '내보내기', '종료'])
-        self.assertEqual([a.text() for a in menus['보기'].actions()], ['글자 크게', '글자 작게', '기본 크기'])
+        self.assertEqual([a.text() for a in menus['보기'].actions() if not a.isSeparator()],
+                         ['글자 크게', '글자 작게', '기본 크기', '시스템 테마', '밝은 테마', '어두운 테마'])
         plan = self.prepare()
         self.assertEqual(window.actual.project_editor.projects, [])
         window.set_mode(window.PLANNING)

@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import os
 import sys
 import tempfile
@@ -53,6 +54,395 @@ class AutosaveGuiTests(unittest.TestCase):
 
     def contents(self):
         return [path.read_bytes() for path in (self.project, *self.people)]
+
+    def test_commented_source_is_not_silently_overwritten(self):
+        original = self.people[0].read_text(encoding='utf-8')
+        original = original.replace('    allocations:', '    # 내부 위치\n    allocations:', 1)
+        self.people[0].write_text('# 사람 설명\n' + original, encoding='utf-8')
+        w = self.open()
+        before, cursor = self.contents(), w._autosave.history.cursor
+        w.people_editor.reorder_people(['김철수', '홍길동'])
+        w.people_editor.people_list.item(1).setText('변경된 사람')
+        self.assertFalse(w.flush_autosave())
+        self.assertEqual(self.contents(), before)
+        self.assertEqual(w._autosave.history.cursor, cursor)
+        self.assertTrue(self.warnings)
+
+    def test_commented_cp949_source_is_not_overwritten(self):
+        source = self.people[0].read_text(encoding='utf-8').replace('year: 2026', 'year: 2026  # 연도')
+        source = source.replace('    allocations:', '    # 내부 위치\n    allocations:', 1)
+        self.people[0].write_bytes(source.encode('cp949'))
+        w = self.open()
+        before = self.contents()
+        w.people_editor.reorder_people(['김철수', '홍길동'])
+        w.people_editor.people_list.item(1).setText('변경된 사람')
+        self.assertFalse(w.flush_autosave())
+        self.assertEqual(self.contents(), before)
+
+    def test_structured_scalar_edit_preserves_inline_and_standalone_comments(self):
+        source = self.people[0].read_text(encoding='utf-8').replace('year: 2026', 'year: 2026 # 연도').replace(
+            '      "A": "1"', '      # 비율 설명\n      "A": "1" # 인라인')
+        self.people[0].write_text(source, encoding='utf-8')
+        w = self.open()
+        w.people_editor.allocations.item(0, 1).setText('0.9')
+        self.assertTrue(w.flush_autosave())
+        saved = self.people[0].read_text(encoding='utf-8')
+        self.assertIn('year: 2026 # 연도', saved)
+        self.assertIn('      # 비율 설명\n      "A": "0.9" # 인라인', saved)
+        self.assertTrue(w._autosave.move(-1))
+        restored = self.people[0].read_text(encoding='utf-8')
+        self.assertIn('      # 비율 설명\n      "A": "1" # 인라인', restored)
+        self.assertTrue(w._autosave.move(1))
+        self.assertEqual(self.people[0].read_text(encoding='utf-8'), saved)
+
+    def test_people_move_keeps_comments_attached_or_positional(self):
+        doc = PeopleDoc('2026', [PersonEntry('홍길동', {'A': '1'}), PersonEntry('김철수', {'B': '1'})])
+        source = dump_people(doc).replace('  - name: "홍길동"', '  - name: "홍길동" # 홍 주석')
+        source = source.replace('  - name: "김철수"', '  # 고정 위치\n  - name: "김철수" # 김 주석')
+        self.people[0].write_text(source, encoding='utf-8')
+        w = self.open()
+        w.people_editor.reorder_people(['김철수', '홍길동'])
+        self.assertTrue(w.flush_autosave())
+        result = self.people[0].read_text(encoding='utf-8')
+        self.assertLess(result.index('김철수" # 김 주석'), result.index('# 고정 위치'))
+        self.assertLess(result.index('# 고정 위치'), result.index('홍길동" # 홍 주석'))
+
+    def test_missing_default_fields_bind_without_changing_original(self):
+        source = 'year: 2026 # 연도\npeople:\n  - name: 홍길동 # 사람\n'
+        self.people[0].write_text(source, encoding='utf-8')
+        w = self.open()
+        self.assertIsNotNone(w._autosave)
+        self.assertEqual(self.people[0].read_text(encoding='utf-8'), source)
+        w.show_page(w.YAML_PAGE)
+        self.assertTrue(w.yaml_panel.select_key('people:2026', prompt_if_dirty=False))
+        self.assertEqual(w.yaml_panel.editor.toPlainText(), source)
+        changed = source.replace('# 사람', '# 수정')
+        w.yaml_panel.editor.setPlainText(changed)
+        self.assertTrue(w.yaml_panel.save_current())
+        self.assertEqual(self.people[0].read_text(encoding='utf-8'), changed)
+        self.assertIsNotNone(w._autosave)
+
+    def test_simple_table_edit_with_missing_defaults_preserves_comments(self):
+        source = 'year: 2026 # 연도\npeople:\n  - name: 홍길동 # 이름\n'
+        self.people[0].write_text(source, encoding='utf-8')
+        w = self.open()
+        w.people_editor.people_list.setCurrentRow(0)
+        w.people_editor.people_list.item(0).setText('홍길순')
+        self.assertTrue(w.flush_autosave())
+        saved = self.people[0].read_text(encoding='utf-8')
+        self.assertIn('홍길순 # 이름', saved)
+        self.assertIn('year: 2026 # 연도', saved)
+
+    def test_annotated_people_add_then_delete_retains_comments(self):
+        source = self.people[0].read_text(encoding='utf-8')
+        source = source.replace('  - name: "홍길동"', '  - name: "홍길동" # 첫째')
+        source = source.replace('  - name: "김철수"', '  # 자리\n  - name: "김철수" # 둘째')
+        self.people[0].write_text(source, encoding='utf-8')
+        w = self.open()
+        w.people_editor.add_person()
+        self.assertTrue(w.flush_autosave())
+        self.assertIn('# 첫째', self.people[0].read_text(encoding='utf-8'))
+        w.people_editor.remove_person()
+        self.assertTrue(w.flush_autosave())
+        saved = self.people[0].read_text(encoding='utf-8')
+        self.assertIn('# 자리\n  - name: "김철수" # 둘째', saved)
+        self.assertIn('# 첫째', saved)
+
+    def test_different_size_people_reorder_through_table(self):
+        source = self.people[0].read_text(encoding='utf-8')
+        source = source.replace('  - name: "홍길동"', '  - name: "홍길동" # 첫째')
+        source = source.replace('  - name: "김철수"', '  # 자리\n  - name: "김철수" # 둘째')
+        self.people[0].write_text(source, encoding='utf-8')
+        w = self.open()
+        w.people_editor.reorder_people(['김철수', '홍길동'])
+        self.assertTrue(w.flush_autosave())
+        saved = self.people[0].read_text(encoding='utf-8')
+        self.assertLess(saved.index('김철수" # 둘째'), saved.index('# 자리'))
+        self.assertLess(saved.index('# 자리'), saved.index('홍길동" # 첫째'))
+        self.assertIn('code:', saved)
+
+    def test_move_keeps_internal_standalone_comment_at_position(self):
+        doc = PeopleDoc('2026', [PersonEntry('홍길동', {'A': '1'}), PersonEntry('김철수', {'B': '1'})])
+        source = dump_people(doc).replace('    allocations:', '    # 내부 자리\n    allocations:', 1)
+        self.people[0].write_text(source, encoding='utf-8')
+        w = self.open()
+        w.people_editor.reorder_people(['김철수', '홍길동'])
+        self.assertTrue(w.flush_autosave())
+        saved = self.people[0].read_text(encoding='utf-8')
+        self.assertIn('  - name: "김철수"\n    # 내부 자리\n    allocations:', saved)
+
+    def test_cp949_ambiguous_comment_preserved_on_table_save(self):
+        source = dump_people(PeopleDoc('2026', [PersonEntry('A', {'A': '1'})])).split('\n', 1)[1] + '# 징\n'
+        self.people[0].write_bytes(source.encode('cp949'))
+        self.window.read_encodings[str(self.people[0].resolve())] = 'cp949'
+        w = self.open()
+        w.people_editor.allocations.item(0, 1).setText('0.9')
+        self.assertTrue(w.flush_autosave())
+        result = self.people[0].read_bytes().decode('cp949')
+        self.assertIn('# 징', result)
+        self.assertNotIn('# ¡', result)
+
+    def test_undo_person_deletion_restores_inline_comment(self):
+        source = self.people[0].read_text(encoding='utf-8').replace(
+            '  - name: "김철수"', '  - name: "김철수" # 사람 주석')
+        self.people[0].write_text(source, encoding='utf-8')
+        w = self.open()
+        w.people_editor.people_list.setCurrentRow(1)
+        w.people_editor.remove_person()
+        self.assertTrue(w.flush_autosave())
+        self.assertNotIn('# 사람 주석', self.people[0].read_text(encoding='utf-8'))
+        after_deletion = self.people[0].read_bytes()
+        self.assertTrue(w._autosave.move(-1))
+        self.assertEqual(self.people[0].read_text(encoding='utf-8'), source)
+        self.assertTrue(w._autosave.move(1))
+        self.assertEqual(self.people[0].read_bytes(), after_deletion)
+        self.assertTrue(w._autosave.move(-1))
+        self.assertEqual(self.people[0].read_text(encoding='utf-8'), source)
+
+    def test_comment_undo_refuses_external_change(self):
+        source = self.people[0].read_text(encoding='utf-8').replace(
+            '  - name: "김철수"', '  - name: "김철수" # 보존')
+        self.people[0].write_text(source, encoding='utf-8')
+        w = self.open()
+        w.people_editor.people_list.setCurrentRow(1)
+        w.people_editor.remove_person()
+        self.assertTrue(w.flush_autosave())
+        cursor = w._autosave.history.cursor
+        external = self.people[0].read_bytes() + b'# external\n'
+        self.people[0].write_bytes(external)
+        with self.assertRaisesRegex(OSError, '외부 변경'):
+            w._autosave.move(-1)
+        self.assertEqual(self.people[0].read_bytes(), external)
+        self.assertEqual(w._autosave.history.cursor, cursor)
+
+    def test_multifile_undo_redo_restores_comments_atomically(self):
+        source = self.project.read_text(encoding='utf-8').replace('alias: "A"', 'alias: "A" # 사업 주석')
+        self.assertIn('# 사업 주석', source)
+        self.project.write_text(source, encoding='utf-8')
+        before = self.contents()
+        w = self.open()
+        w.confirm = lambda *args: True
+        w.project_editor.table.setCurrentCell(0, 0)
+        w.project_editor.remove_project()
+        self.assertTrue(w.flush_autosave(), self.warnings)
+        after = self.contents()
+        self.assertNotEqual(after, before)
+        cursor = w._autosave.history.cursor
+        with patch('allocation.autosave.storage.write_bundle', side_effect=OSError('실패')):
+            with self.assertRaises(OSError):
+                w._autosave.move(-1)
+        self.assertEqual(self.contents(), after)
+        self.assertEqual(w._autosave.history.cursor, cursor)
+        self.assertTrue(w._autosave.move(-1))
+        self.assertEqual(self.contents(), before)
+        self.assertTrue(w._autosave.move(1))
+        self.assertEqual(self.contents(), after)
+
+    def test_people_edit_after_undo_does_not_rewrite_noncanonical_project(self):
+        original_project = self.project.read_text(encoding='utf-8').replace('projects:', 'projects:   ', 1)
+        self.project.write_text(original_project, encoding='utf-8')
+        original_people = self.people[0].read_text(encoding='utf-8').replace('people:', 'people:   ', 1)
+        self.people[0].write_text(original_people, encoding='utf-8')
+        project_initial = self.project.read_bytes(), self.project.stat().st_mtime_ns
+        w = self.open()
+        w.people_editor.allocations.item(0, 1).setText('0.9')
+        self.assertTrue(w.flush_autosave())
+        self.assertEqual((self.project.read_bytes(), self.project.stat().st_mtime_ns), project_initial)
+        self.assertTrue(w._autosave.move(-1))
+        w.restore_history_state()
+        before = self.project.read_bytes(), self.project.stat().st_mtime_ns
+        self.assertEqual(before[0], original_project.encode('utf-8'))
+        w.people_editor.allocations.item(0, 1).setText('0.8')
+        self.assertTrue(w.flush_autosave())
+        self.assertEqual((self.project.read_bytes(), self.project.stat().st_mtime_ns), before)
+
+    def test_person_rename_keeps_same_line_comment(self):
+        source = self.people[0].read_text(encoding='utf-8').replace(
+            '  - name: "홍길동"', '  - name: "홍길동" # 이름 메모')
+        self.people[0].write_text(source, encoding='utf-8')
+        w = self.open()
+        w.people_editor.people_list.item(0).setText('홍길순')
+        self.assertTrue(w.flush_autosave())
+        saved = self.people[0].read_text(encoding='utf-8')
+        self.assertIn('홍길순" # 이름 메모', saved)
+        self.assertIn('김철수', saved)
+
+    def test_delete_last_person_preserves_standalone_comment_and_undo(self):
+        source = dump_people(PeopleDoc('2026', [PersonEntry('홍길동', {'A': '1'})]))
+        source = source.replace('  - name: "홍길동"', '  - name: "홍길동" # 삭제 메모') + '  # 남길 메모\n'
+        self.people[0].write_text(source, encoding='utf-8')
+        w = self.open()
+        w.people_editor.people_list.setCurrentRow(0)
+        w.people_editor.remove_person()
+        self.assertTrue(w.flush_autosave())
+        saved = self.people[0].read_text(encoding='utf-8')
+        self.assertIn('people: []', saved)
+        self.assertIn('# 남길 메모', saved)
+        self.assertNotIn('# 삭제 메모', saved)
+        self.assertTrue(w._autosave.move(-1))
+        self.assertEqual(self.people[0].read_text(encoding='utf-8'), source)
+        self.assertTrue(w._autosave.move(1))
+        self.assertEqual(self.people[0].read_text(encoding='utf-8'), saved)
+
+    def test_project_delete_references_preserves_comments_and_undo(self):
+        for path in self.people:
+            text = path.read_text(encoding='utf-8')
+            if path == self.people[0]:
+                text = text.replace('      "A": "1"', '      "A": "1"\n      "B": "0.5"', 1)
+                text = text.replace('      "B": "0.5"', '      "B": "0.5" # 함께 있는 B 주석', 1)
+            text = text.replace('      "A": "1"', '      "A": "1" # A 주석')
+            text = text.replace('      "B": "1"', '      "B": "1" # B 주석')
+            self.assertIn('# A 주석', text)
+            path.write_text(text, encoding='utf-8')
+        before = self.contents()
+        w = self.open()
+        w.confirm = lambda *args: True
+        w.project_editor.table.setCurrentCell(0, 0)
+        w.project_editor.remove_project()
+        self.assertTrue(w.flush_autosave(), self.warnings)
+        after = self.contents()
+        for path in self.people:
+            saved = path.read_text(encoding='utf-8')
+            self.assertNotIn('# A 주석', saved)
+            self.assertIn('"B": "1" # B 주석', saved)
+            if path == self.people[0]:
+                self.assertIn('"B": "0.5" # 함께 있는 B 주석', saved)
+        self.assertTrue(w._autosave.move(-1))
+        self.assertEqual(self.contents(), before)
+        self.assertTrue(w._autosave.move(1))
+        self.assertEqual(self.contents(), after)
+
+    def test_project_delete_reference_failure_rolls_back_comments(self):
+        for path in self.people:
+            text = path.read_text(encoding='utf-8').replace('      "A": "1"', '      "A": "1" # A 보존')
+            path.write_text(text, encoding='utf-8')
+        w = self.open()
+        w.confirm = lambda *args: True
+        before = self.contents()
+        cursor = w._autosave.history.cursor
+        real_replace, calls = os.replace, []
+        def fail_second(source, destination):
+            calls.append(destination)
+            if len(calls) == 2:
+                raise OSError('주입된 교체 실패')
+            return real_replace(source, destination)
+        with patch('allocation.storage.os.replace', side_effect=fail_second):
+            w.project_editor.table.setCurrentCell(0, 0)
+            w.project_editor.remove_project()
+            self.assertFalse(w.flush_autosave())
+        self.assertEqual(self.contents(), before)
+        self.assertEqual(w._autosave.history.cursor, cursor)
+
+    def test_first_allocation_preserves_comments_and_other_files_with_history(self):
+        source = dump_people(PeopleDoc('2026', [PersonEntry('가', {})]))
+        source = source.replace('    allocations: {}', '    allocations: {} # 참여율\n    # 참여 자리')
+        self.people[0].write_text(source, encoding='utf-8')
+        w = self.open()
+        untouched = [(p.read_bytes(), p.stat().st_mtime_ns) for p in (self.project, self.people[1])]
+        w.people_editor.add_row()
+        w.people_editor.allocations.item(0, 0).setText('A')
+        w.people_editor.allocations.item(0, 1).setText('0.5')
+        self.assertTrue(w.flush_autosave(), self.warnings)
+        saved = self.people[0].read_bytes()
+        self.assertIn(b'# ', saved)
+        self.assertIn('# 참여율\n    # 참여 자리\n', saved.decode('utf-8'))
+        self.assertEqual([(p.read_bytes(), p.stat().st_mtime_ns) for p in (self.project, self.people[1])], untouched)
+        self.assertTrue(w._autosave.move(-1))
+        self.assertEqual(self.people[0].read_text(encoding='utf-8'), source)
+        self.assertTrue(w._autosave.move(1))
+        self.assertEqual(self.people[0].read_bytes(), saved)
+        self.assertEqual([(p.read_bytes(), p.stat().st_mtime_ns) for p in (self.project, self.people[1])], untouched)
+
+    def test_first_person_preserves_comments_other_files_and_history(self):
+        source = dump_people(PeopleDoc('2026', []))
+        source = source.replace('people: []', 'people: [] # 사람 목록\n  # 사람 자리')
+        self.people[0].write_text(source, encoding='utf-8')
+        w = self.open()
+        untouched = [(p.read_bytes(), p.stat().st_mtime_ns) for p in (self.project, self.people[1])]
+        w.people_editor.add_person()
+        self.assertTrue(w.flush_autosave(), self.warnings)
+        saved = self.people[0].read_bytes()
+        self.assertIn('# 사람 목록\n  # 사람 자리\n', saved.decode('utf-8'))
+        self.assertTrue(w._autosave.move(-1))
+        self.assertEqual(self.people[0].read_text(encoding='utf-8'), source)
+        self.assertTrue(w._autosave.move(1))
+        self.assertEqual(self.people[0].read_bytes(), saved)
+        self.assertEqual([(p.read_bytes(), p.stat().st_mtime_ns) for p in (self.project, self.people[1])], untouched)
+
+    def test_first_project_preserves_comments_other_files_and_history(self):
+        source = dump_projects(ProjectList()).replace('projects: []', 'projects: [] # 사업 목록\n  # 사업 자리')
+        self.project.write_text(source, encoding='utf-8')
+        w = self.open()
+        untouched = [(p.read_bytes(), p.stat().st_mtime_ns) for p in self.people]
+        w.project_editor.add_project()
+        self.assertTrue(w.flush_autosave(), self.warnings)
+        saved = self.project.read_bytes()
+        self.assertIn('# 사업 목록\n  # 사업 자리\n', saved.decode('utf-8'))
+        self.assertTrue(w._autosave.move(-1))
+        self.assertEqual(self.project.read_text(encoding='utf-8'), source)
+        self.assertTrue(w._autosave.move(1))
+        self.assertEqual(self.project.read_bytes(), saved)
+        self.assertEqual([(p.read_bytes(), p.stat().st_mtime_ns) for p in self.people], untouched)
+
+    def test_allocation_add_add_edit_delete_with_undo_redo(self):
+        source = dump_people(PeopleDoc('2026', [PersonEntry('가', {})]))
+        source = source.replace('    allocations: {}', '    allocations: {} # 비율\n    # 제자리')
+        self.people[0].write_text(source, encoding='utf-8')
+        w = self.open()
+        def close_editor():
+            popup = self.app.activePopupWidget()
+            if popup is not None:
+                popup.hide()
+            w.people_editor.allocations.clearFocus()
+            w.deleteLater()
+            self.app.processEvents()
+        self.addCleanup(close_editor)
+        other = [(p.read_bytes(), p.stat().st_mtime_ns) for p in (self.project, self.people[1])]
+        states = [self.people[0].read_bytes()]
+        for alias, rate in (('A', '0.4'), ('B', '0.6')):
+            w.people_editor.add_row()
+            row = w.people_editor.allocations.rowCount() - 1
+            w.people_editor.allocations.item(row, 0).setText(alias)
+            w.people_editor.allocations.item(row, 1).setText(rate)
+            self.assertTrue(w.flush_autosave(), self.warnings)
+            states.append(self.people[0].read_bytes())
+        w.people_editor.allocations.item(0, 1).setText('0.3')
+        self.assertTrue(w.flush_autosave(), self.warnings)
+        states.append(self.people[0].read_bytes())
+        w.people_editor.allocations.setCurrentCell(1, 0)
+        w.people_editor.remove_row()
+        self.assertTrue(w.flush_autosave(), self.warnings)
+        states.append(self.people[0].read_bytes())
+        for expected in reversed(states[:-1]):
+            self.assertTrue(w._autosave.move(-1))
+            self.assertEqual(self.people[0].read_bytes(), expected)
+        for expected in states[1:]:
+            self.assertTrue(w._autosave.move(1))
+            self.assertEqual(self.people[0].read_bytes(), expected)
+        for state in states:
+            self.assertIn('# 비율\n    # 제자리'.encode('utf-8'), state)
+        self.assertEqual([(p.read_bytes(), p.stat().st_mtime_ns) for p in (self.project, self.people[1])], other)
+
+    def test_new_blank_allocation_then_select_alias_in_separate_saves(self):
+        source = dump_people(PeopleDoc('2026', [PersonEntry('가', {'A': '0.4'})]))
+        source = source.replace('"A": "0.4"', '"A": "0.4" # A 메모')
+        self.people[0].write_text(source, encoding='utf-8')
+        w = self.open()
+        def close_editor():
+            popup = self.app.activePopupWidget()
+            if popup is not None:
+                popup.hide()
+            w.people_editor.allocations.clearFocus()
+            w.deleteLater()
+            self.app.processEvents()
+        self.addCleanup(close_editor)
+        w.people_editor.add_row()
+        self.assertTrue(w.flush_autosave(), self.warnings)
+        w.people_editor.allocations.item(1, 0).setText('B')
+        self.assertTrue(w.flush_autosave(), self.warnings)
+        saved = self.people[0].read_text(encoding='utf-8')
+        self.assertIn('"A": "0.4" # A 메모', saved)
+        self.assertIn('"B":', saved)
 
     def test_import_and_rate_save(self):
         paths = [self.project, *self.people]
@@ -157,6 +547,30 @@ class AutosaveGuiTests(unittest.TestCase):
         self.assertTrue(self.people[0].read_bytes().startswith(b'\xef\xbb\xbf'))
         doc, _ = read_people(self.people[0].read_text(encoding='utf-8-sig'))
         self.assertEqual(doc.people[0].allocations['A'], '0.9')
+
+    def test_undo_redo_restores_encoding_and_allows_further_edits(self):
+        source = dump_people(PeopleDoc('2026', [PersonEntry('홍길동', {'A': '1'})])) + '# 징\n'
+        original = source.encode('cp949')
+        self.people[0].write_bytes(original)
+        w = self.open()
+        w.confirm = lambda *args: True
+        w.people_editor.people_list.item(0).setText('홍길동😀')
+        self.assertTrue(w.flush_autosave())
+        utf8 = self.people[0].read_bytes()
+        self.assertIn('😀', utf8.decode('utf-8'))
+        self.assertTrue(w._autosave.move(-1))
+        w.restore_history_state()
+        self.assertEqual(self.people[0].read_bytes(), original)
+        self.assertEqual(w.file_encodings[str(self.people[0].resolve())][0], 'cp949')
+        persisted = json.loads(w.settings.value('read_encodings'))
+        self.assertEqual(persisted[str(self.people[0].resolve())], 'cp949')
+        self.assertTrue(w._autosave.move(1))
+        w.restore_history_state()
+        self.assertEqual(self.people[0].read_bytes(), utf8)
+        self.assertEqual(w.file_encodings[str(self.people[0].resolve())][0], 'utf-8')
+        w.people_editor.allocations.item(0, 1).setText('0.8')
+        self.assertTrue(w.flush_autosave())
+        self.assertIn('# 징', self.people[0].read_bytes().decode('utf-8'))
 
     def test_cp949_unrepresentable_requires_confirmation(self):
         self.people[0].write_bytes(self.people[0].read_text(encoding='utf-8').encode('cp949'))

@@ -41,8 +41,18 @@ DARK = {
 }
 
 
+_mode = 'system'
+
+
+def set_mode(mode):
+    global _mode
+    _mode = mode if mode in ('system', 'light', 'dark') else 'system'
+
+
 def is_dark():
-    """시스템 팔레트가 다크 테마인지. 앱이 없으면 라이트로 간주한다."""
+    """명시한 테마를 우선하고, 시스템 설정이면 앱 팔레트를 따른다."""
+    if _mode != 'system':
+        return _mode == 'dark'
     app = QGuiApplication.instance()
     if app is None:
         return False

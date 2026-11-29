@@ -84,6 +84,41 @@ class ThemeRenderingTests(unittest.TestCase):
         self.app.processEvents()
         return window, people, result, plan, legend
 
+    def test_menu_switches_both_workspaces_and_keeps_yaml_dark(self):
+        from allocation.gui import MainWindow
+        with tempfile.TemporaryDirectory() as tmp, patch.object(theme, 'high_contrast_active', return_value=False):
+            settings = QSettings(str(Path(tmp) / 'settings.ini'), QSettings.IniFormat)
+            window = MainWindow(settings)
+            try:
+                menus = {action.text(): action.menu() for action in window.menuBar().actions()}
+                view = menus['보기']
+                actions = {action.text(): action for action in view.actions()}
+                self.assertIn('어두운 테마', actions)
+                self.assertIn('밝은 테마', actions)
+                for name, color in [('어두운 테마', theme.DARK['window']), ('밝은 테마', theme.LIGHT['window'])]:
+                    actions[name].trigger()
+                    self.app.processEvents()
+                    self.assertEqual(window.palette().color(QPalette.Window).name(), color.lower())
+                    for workspace in window.workspaces:
+                        self.assertEqual(workspace.palette().color(QPalette.Window).name(), color.lower())
+                        self.assertEqual(workspace.yaml_panel.editor._colors['bg'].lower(), '#1e1e1e')
+                self.assertEqual(settings.value('theme_mode'), 'light')
+                window.close()
+                window = MainWindow(settings)
+                self.assertFalse(theme.is_dark())
+                self.assertEqual(window.palette().color(QPalette.Window).name(), theme.LIGHT['window'].lower())
+                view = next(action.menu() for action in window.menuBar().actions() if action.text() == '보기')
+                actions = {action.text(): action for action in view.actions()}
+                self.assertTrue(actions['밝은 테마'].isChecked())
+                actions['시스템 테마'].trigger()
+                self.assertEqual(settings.value('theme_mode'), 'system')
+                with patch.object(theme, 'high_contrast_active', return_value=True):
+                    actions['어두운 테마'].trigger()
+                    self.assertEqual(window.palette().color(QPalette.Window), self.app.palette().color(QPalette.Window))
+            finally:
+                window.close()
+                theme.set_mode('system')
+
     def test_palette_contrast_pairs(self):
         for name, colors in [('light', theme.LIGHT), ('dark', theme.DARK)]:
             with self.subTest(theme=name):

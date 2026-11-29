@@ -1439,6 +1439,7 @@ class YamlEditorPanel(QWidget):
             while self.tab_bar.count():
                 self.tab_bar.removeTab(0)
             for key, title, kind, year, enc, text in specs:
+                text = w.yaml_source_text(key, text)
                 prev = old_buffers.get(key)
                 if prev is not None and preserve_dirty and prev.dirty:
                     buf = prev

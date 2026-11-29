@@ -22,6 +22,7 @@ class PreparedMove:
     rendered: dict
     jobs: list
     fingerprints: dict
+    metadata: object = None
 
 
 class TransactionalSession:
@@ -32,8 +33,15 @@ class TransactionalSession:
     예외는 호출자에게 전달되며 실패한 작업은 이력에 기록되지 않는다.
     """
 
-    def __init__(self, snapshot, serialize, *, backed_up=None):
+    def __init__(self, snapshot, serialize, *, backed_up=None, validate_jobs=None, capture_history_bytes=False,
+                 history_metadata=None, restore_metadata=None, compare_model=None):
         self._serialize = serialize
+        self._compare_model = compare_model
+        self._history_metadata = history_metadata
+        self._restore_metadata = restore_metadata
+        self._capture_history_bytes = capture_history_bytes
+        self._raw_history = []
+        self._validate_jobs = validate_jobs
         self._state = deepcopy(snapshot)
         self._serialized = self._render(self._state)
         self._fingerprints = {path: self._fingerprint(path) for path in self._serialized}
@@ -76,13 +84,25 @@ class TransactionalSession:
         return self._backed_up.copy()
 
     def _prepare(self, snapshot):
+        self.check_fingerprints()
         state = deepcopy(snapshot)
         rendered = self._render(state)
         if rendered.keys() != self._serialized.keys():
             raise ValueError('등록되지 않았거나 누락된 저장 경로: '
                              + ', '.join(map(str, rendered.keys() ^ self._serialized.keys())))
+        if self._compare_model:
+            before = {Path(path).resolve(): value for path, value in self._compare_model(deepcopy(self._state)).items()}
+            after = {Path(path).resolve(): value for path, value in self._compare_model(deepcopy(state)).items()}
+            if before.keys() != rendered.keys() or after.keys() != rendered.keys():
+                raise ValueError('업무 비교 경로가 저장 경로와 일치하지 않습니다.')
+            for path in rendered:
+                if before[path] == after[path]:
+                    rendered[path] = self._serialized[path]
         jobs = [(path, data) for path, data in rendered.items()
                 if data != self._serialized[path]]
+        if self._validate_jobs and jobs:
+            self.check_fingerprints()
+            self._validate_jobs(jobs)
         return state, rendered, jobs
 
     def _write(self, jobs):
@@ -109,9 +129,18 @@ class TransactionalSession:
         # list 하위 클래스의 부가 metadata처럼 __eq__가 놓치는 자료도
         # 직렬화된 바이트가 다르면 업무 변경이다.
         history.record(label, self._state, state, force=True)
+        if self._capture_history_bytes:
+            self.check_fingerprints()
+            before = {path: path.read_bytes() if path.exists() else None for path in rendered}
+            after = before.copy()
+            after.update(jobs)
+            metadata = deepcopy(self._history_metadata()) if self._history_metadata else (None, None)
+            raw_history = self._raw_history[:self._history.cursor] + [(before, after, *metadata)]
         self._write(jobs)
         self._accept(state, rendered, jobs)
         self._history = history
+        if self._capture_history_bytes:
+            self._raw_history = raw_history
         return True
 
     def create_missing(self):
@@ -143,25 +172,43 @@ class TransactionalSession:
         prepared = []
 
         def apply(snapshot):
-            prepared.append(self._prepare(snapshot))
+            if self._capture_history_bytes:
+                self.check_fingerprints()
+                target = self._history.cursor + delta
+                rendered = (self._raw_history[target][0] if delta < 0
+                            else self._raw_history[target - 1][1]).copy()
+                if any(data is None for data in rendered.values()):
+                    raise ValueError('파일 부재를 이력으로 복원할 수 없습니다.')
+                jobs = [(path, data) for path, data in rendered.items()
+                        if hashlib.sha256(data).digest() != self._fingerprints[path]]
+                prepared.append((deepcopy(snapshot), rendered, jobs))
+            else:
+                prepared.append(self._prepare(snapshot))
             return True
 
         if not history.move(delta, apply):
             return None
         state, rendered, jobs = prepared[0]
+        metadata = None
+        if self._capture_history_bytes:
+            target = self._history.cursor + delta
+            metadata = deepcopy(self._raw_history[target][2] if delta < 0 else self._raw_history[target - 1][3])
         return PreparedMove(self, self._history.cursor, history, state, rendered, jobs,
-                            self._fingerprints.copy())
+                            self._fingerprints.copy(), metadata)
 
     def accept_move(self, prepared, backed_up):
         """호출자가 단일 묶음 저장에 성공한 이후 준비된 상태를 채택한다."""
         if prepared.session is not self or prepared.cursor != self._history.cursor:
             raise ValueError('오래된 이력 이동입니다.')
         self._accept(prepared.state, prepared.rendered, prepared.jobs)
+        if self._restore_metadata and prepared.metadata is not None:
+            self._restore_metadata(prepared.metadata)
         self._history = prepared.history
         self._backed_up = set(backed_up)
 
     def discard_redo(self):
         del self._history.entries[self._history.cursor:]
+        del self._raw_history[self._history.cursor:]
 
     def check_fingerprints(self):
         """준비된 이력이 의존하는 모든 원본이 현재 상태인지 확인한다."""

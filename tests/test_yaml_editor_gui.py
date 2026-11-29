@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
@@ -17,6 +18,7 @@ else:
     from PySide6.QtWidgets import QApplication
     from allocation.gui import MainWindow
 
+from allocation import storage
 from allocation.document import (PeopleDoc, PersonEntry, PlanDoc, PlanPersonEntry, ProjectEntry, ProjectList,
                                  YearEntry, dump_people, dump_plan, dump_projects)
 from allocation.yaml_editor import (clean_yaml_text, extract_error_line, find_item_line, token_at_position,
@@ -218,6 +220,110 @@ class YamlEditorGuiTests(unittest.TestCase):
         self.assertTrue(ed.document().findBlockByNumber(target_line + 1).isVisible())
         rect_after_unfold = ed.blockBoundingGeometry(target_block).translated(ed.contentOffset())
         self.assertAlmostEqual(rect_after_unfold.top(), rect_before.top(), delta=2.0)
+
+    def test_original_comments_are_shown_and_comment_only_edit_is_saved(self):
+        initial = self.h.read_text(encoding='utf-8') + '# 마지막 주석\n'
+        self.h.write_text(initial, encoding='utf-8')
+        window = MainWindow(QSettings(str(self.root / 'comments.ini'), QSettings.IniFormat))
+        self.addCleanup(window.deleteLater)
+        w = window.actual
+        w.warn = lambda *args: self.warnings.append(args)
+        self.assertEqual(w.import_files([str(self.p), str(self.h)]), ([], []))
+        w.select_year('2026')
+        w.show_page(w.YAML_PAGE)
+        panel = w.yaml_panel
+        self.assertTrue(panel.select_key('people:2026', prompt_if_dirty=False))
+        self.assertEqual(panel.editor.toPlainText(), initial)
+        changed = initial.replace('# 마지막 주석', '# 수정한 주석')
+        panel.editor.setPlainText(changed)
+        self.assertTrue(panel.save_current())
+        self.assertEqual(self.h.read_text(encoding='utf-8'), changed)
+        self.assertFalse(panel.has_dirty())
+
+    def test_comment_only_save_preserves_cp949_encoding(self):
+        initial = self.h.read_text(encoding='utf-8') + '# 메모\n'
+        self.h.write_bytes(initial.encode('cp949'))
+        window = MainWindow(QSettings(str(self.root / 'cp949.ini'), QSettings.IniFormat))
+        self.addCleanup(window.deleteLater)
+        w = window.actual
+        w.warn = lambda *args: self.warnings.append(args)
+        self.assertEqual(w.import_files([str(self.p), str(self.h)]), ([], []))
+        w.select_year('2026')
+        w.show_page(w.YAML_PAGE)
+        panel = w.yaml_panel
+        self.assertTrue(panel.select_key('people:2026', prompt_if_dirty=False))
+        panel.editor.setPlainText(initial.replace('# 메모', '# 변경한 메모'))
+        self.assertTrue(panel.save_current())
+        self.assertEqual(self.h.read_bytes(), initial.replace('# 메모', '# 변경한 메모').encode('cp949'))
+
+    def test_global_undo_redo_restores_deleted_person_comment(self):
+        source = self.h.read_text(encoding='utf-8').replace(
+            '  - name: "나"', '  - name: "나" # 개인 메모')
+        self.h.write_text(source, encoding='utf-8')
+        window = MainWindow(QSettings(str(self.root / 'history-comments.ini'), QSettings.IniFormat))
+        self.addCleanup(window.deleteLater)
+        w = window.actual
+        w.warn = lambda *args: self.warnings.append(args)
+        self.assertEqual(w.import_files([str(self.p), str(self.h)]), ([], []))
+        w.select_year('2026')
+        w.people_editor.people_list.setCurrentRow(1)
+        w.people_editor.remove_person()
+        self.assertTrue(w.flush_autosave())
+        deleted = self.h.read_bytes()
+        self.assertTrue(window.move_history(-1))
+        self.assertEqual(self.h.read_text(encoding='utf-8'), source)
+        self.assertTrue(window.move_history(1))
+        self.assertEqual(self.h.read_bytes(), deleted)
+
+    def test_export_rejects_source_change_during_write(self):
+        w = self.window.actual
+        output = self.root / 'race-copy.yaml'
+        original = self.h.read_text(encoding='utf-8')
+        def competing_write(*args, **kwargs):
+            self.h.write_text(original + '# 외부 수정\n', encoding='utf-8')
+            return storage.write_bundle(*args, **kwargs)
+        with patch('allocation.gui.write_bundle', side_effect=competing_write):
+            self.assertFalse(w.export_one(output, 'people'))
+        self.assertFalse(output.exists())
+        self.assertTrue(self.h.read_text(encoding='utf-8').endswith('# 외부 수정\n'))
+
+    def test_export_existing_identical_commented_copy(self):
+        initial = self.h.read_text(encoding='utf-8') + '# 원본 메모\n'
+        self.h.write_text(initial, encoding='utf-8')
+        window = MainWindow(QSettings(str(self.root / 'same-copy.ini'), QSettings.IniFormat))
+        self.addCleanup(window.deleteLater)
+        w = window.actual
+        w.warn = lambda *args: self.warnings.append(args)
+        w.confirm = lambda *args: True
+        self.assertEqual(w.import_files([str(self.p), str(self.h)]), ([], []))
+        w.select_year('2026')
+        output = self.root / 'same.yaml'
+        output.write_text(initial, encoding='utf-8')
+        self.assertTrue(w.export_one(output, 'people'))
+        self.assertEqual(output.read_text(encoding='utf-8'), initial)
+
+    def test_export_copy_preserves_source_comment(self):
+        initial = self.h.read_text(encoding='utf-8') + '# 원본 메모\n'
+        self.h.write_text(initial, encoding='utf-8')
+        window = MainWindow(QSettings(str(self.root / 'export.ini'), QSettings.IniFormat))
+        self.addCleanup(window.deleteLater)
+        w = window.actual
+        w.warn = lambda *args: self.warnings.append(args)
+        self.assertEqual(w.import_files([str(self.p), str(self.h)]), ([], []))
+        w.select_year('2026')
+        output = self.root / 'copy.yaml'
+        self.assertTrue(w.export_one(output, 'people'))
+        self.assertIn('# 원본 메모', output.read_text(encoding='utf-8'))
+
+    def test_value_and_new_comment_is_rejected_without_losing_either(self):
+        panel = self._open_yaml_tab(self.window.actual, 'people:2026')
+        before = self.h.read_bytes()
+        text = panel.editor.toPlainText().replace('"1.00000"', '"0.90000" # 중요한 메모', 1)
+        panel.editor.setPlainText(text)
+        self.assertFalse(panel.save_current())
+        self.assertEqual(self.h.read_bytes(), before)
+        self.assertTrue(panel.has_dirty())
+        self.assertEqual(panel.editor.toPlainText(), text)
 
     def test_manual_ctrl_s_no_autosave_and_full_roundtrip(self):
         w = self.window.actual
