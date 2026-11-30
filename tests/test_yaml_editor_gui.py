@@ -13,7 +13,7 @@ if importlib.util.find_spec('PySide6') is None:
     QApplication = None
 else:
     from PySide6.QtCore import QPointF, QSettings, Qt
-    from PySide6.QtGui import QTextCursor
+    from PySide6.QtGui import QFontInfo, QFontMetrics, QTextCursor
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
     from allocation.gui import MainWindow
@@ -117,6 +117,21 @@ class YamlEditorGuiTests(unittest.TestCase):
         self.assertEqual(w.pages.currentIndex(), w.YAML_PAGE)
         self.assertTrue(w.yaml_panel.select_key(key, prompt_if_dirty=False))
         return w.yaml_panel
+
+    def test_yaml_document_font_follows_editor_across_tabs_and_zoom(self):
+        for workspace, people_key in ((self.window.actual, 'people:2026'),
+                                      (self.window.plan, 'plan:2026')):
+            panel = self._open_yaml_tab(workspace, key=people_key)
+            ed = panel.editor
+            for key, size in (('projects', 12), (people_key, 12), ('projects', 14), (people_key, 14)):
+                panel.set_font_size(size - 2)
+                self.assertTrue(panel.select_key(key, prompt_if_dirty=False))
+                font = ed.document().defaultFont()
+                self.assertEqual(font.family(), ed.font().family())
+                self.assertEqual(font.pointSize(), size)
+                self.assertTrue(QFontInfo(font).fixedPitch())
+                metrics = QFontMetrics(font)
+                self.assertEqual(len({metrics.horizontalAdvance(ch) for ch in '0Oo1Il'}), 1)
 
     def test_editor_theme_font_indent_comment_move_and_folding(self):
         panel = self._open_yaml_tab(key='people:2026')

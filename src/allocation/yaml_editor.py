@@ -155,14 +155,15 @@ YAML_FONT_OFFSET = 2
 
 def coding_font(point_size=12):
     """한글/영문 2:1 정렬에 유리한 코딩 전용 고정폭 폰트를 고른다."""
-    preferred = ('D2Coding', 'Sarasa Mono K', 'Noto Sans Mono CJK KR',
-                 'Cascadia Mono', 'Consolas', 'DejaVu Sans Mono', 'Courier New')
+    preferred = ('D2Coding', 'Sarasa Mono K', 'Cascadia Mono', 'JetBrains Mono',
+                 'Consolas', 'DejaVu Sans Mono', 'Noto Sans Mono CJK KR', 'Courier New')
     available = set(QFontDatabase.families())
     chosen = next((name for name in preferred if name in available), None)
     if chosen is None:
         font = QFontDatabase.systemFont(QFontDatabase.FixedFont)
     else:
         font = QFont(chosen)
+    font.setStyleHint(QFont.Monospace)
     font.setFixedPitch(True)
     font.setPointSize(max(7, min(28, int(point_size))))
     return font
@@ -619,7 +620,9 @@ class YamlCodeEditor(QPlainTextEdit):
 
     def apply_editor_style(self, *, point_size=None, use_dark=True):
         if point_size is not None:
-            self.setFont(coding_font(point_size))
+            font = coding_font(point_size)
+            self.setFont(font)
+            self.document().setDefaultFont(font)
         self._colors = editor_colors(use_dark)
         c = self._colors
         self.setStyleSheet(
@@ -635,6 +638,8 @@ class YamlCodeEditor(QPlainTextEdit):
     def set_document_buffer(self, document, *, kind='projects', folded_starts=None, cursor_pos=0):
         """다른 파일 탭의 QTextDocument로 전환하며 강조기·폴딩·커서를 복원한다."""
         self._kind = kind
+        # 탭의 개별 문서도 편집기의 글꼴과 확대 상태를 사용한다.
+        document.setDefaultFont(self.font())
         self.setDocument(document)
         self._highlighter.setDocument(document)
         self._highlighter.rehighlight()
